@@ -79,6 +79,11 @@ final class RecordingPipeline: @unchecked Sendable {
     private var lastVideoTime = CMTime.invalid
     private var lastAudioEnd = CMTime.invalid
     private var pendingAudio: [CMSampleBuffer] = []
+    /// Frames waiting for the encoder. Kept short because the cameras have few buffers to lend.
+    private var pendingVideo: [(buffer: CVPixelBuffer, time: CMTime)] = []
+    private static let maxPendingVideo = 6
+    private var videoFinished = false
+    private var audioFinished = false
     private var videoReachedStop = false
     private var audioReachedStop = false
     private var frameCount = 0
@@ -204,8 +209,8 @@ final class RecordingPipeline: @unchecked Sendable {
     var isReadyForMoreMedia: Bool {
         dispatchPrecondition(condition: .onQueue(queue))
         if state == .finished { return true }
-        drainAudio()
-        return videoInput.isReadyForMoreMediaData && pendingAudio.count < 100
+        drain()
+        return pendingVideo.isEmpty && videoInput.isReadyForMoreMediaData
     }
 
     // MARK: Frames
@@ -247,14 +252,12 @@ final class RecordingPipeline: @unchecked Sendable {
             sessionStarted = true
             firstVideoTime = presentationTime
         }
-        guard videoInput.isReadyForMoreMediaData else { droppedFrames += 1; return }
-        if adaptor.append(frame, withPresentationTime: presentationTime) {
-            lastVideoTime = presentationTime
-            frameCount += 1
-        } else {
-            reportWriterFailure()
-        }
-        drainAudio()
+        drainVideo()
+        guard pendingVideo.count < Self.maxPendingVideo else { droppedFrames += 1; return }
+        pendingVideo.append((frame, presentationTime))
+        lastVideoTime = presentationTime
+        frameCount += 1
+        drain()
     }
 
     func appendAudio(_ sampleBuffer: CMSampleBuffer) {
@@ -286,7 +289,7 @@ final class RecordingPipeline: @unchecked Sendable {
         lastAudioEnd = CMTimeAdd(start, duration)
         pendingAudio.append(buffer)
         if pendingAudio.count > 600 { pendingAudio.removeFirst() }
-        drainAudio()
+        drain()
     }
 
     // MARK: Timeline
@@ -305,8 +308,21 @@ final class RecordingPipeline: @unchecked Sendable {
         return result
     }
 
+    private func drain() {
+        drainVideo()
+        drainAudio()
+    }
+
+    private func drainVideo() {
+        guard sessionStarted, !videoFinished, writer.status == .writing else { return }
+        while let next = pendingVideo.first, videoInput.isReadyForMoreMediaData {
+            pendingVideo.removeFirst()
+            if !adaptor.append(next.buffer, withPresentationTime: next.time) { reportWriterFailure(); return }
+        }
+    }
+
     private func drainAudio() {
-        guard sessionStarted, let audioInput, writer.status == .writing else { return }
+        guard sessionStarted, let audioInput, !audioFinished, writer.status == .writing else { return }
         while let next = pendingAudio.first, audioInput.isReadyForMoreMediaData {
             pendingAudio.removeFirst()
             let end = CMTimeAdd(CMSampleBufferGetPresentationTimeStamp(next), CMSampleBufferGetDuration(next))
@@ -326,7 +342,6 @@ final class RecordingPipeline: @unchecked Sendable {
         guard state == .stopping, let completion else { return }
         state = .finished
         self.completion = nil
-        drainAudio()
         guard sessionStarted, frameCount > 0 else {
             if writer.status == .writing { writer.cancelWriting() }
             completion(.failure(PipelineError.noFrames))
@@ -338,17 +353,41 @@ final class RecordingPipeline: @unchecked Sendable {
         }
         let rate = settings.timeLapseInterval == nil ? Int32(settings.frameRate) : Self.timeLapsePlaybackRate
         let end = CMTimeAdd(lastVideoTime, CMTime(value: 1, timescale: rate))
-        writer.endSession(atSourceTime: end)
-        videoInput.markAsFinished()
-        audioInput?.markAsFinished()
         let output = Output(url: settings.url, duration: CMTimeSubtract(end, firstVideoTime).seconds,
                             frames: frameCount, droppedFrames: droppedFrames, flips: flipCount)
-        writer.finishWriting { [self] in
-            if writer.status == .completed {
-                completion(.success(output))
-            } else {
+        writeRemaining(until: .now() + 5) { [self] in
+            guard writer.status == .writing else {
                 completion(.failure(PipelineError.writer(writer.error?.localizedDescription ?? "")))
+                return
             }
+            writer.endSession(atSourceTime: end)
+            writer.finishWriting { [self] in
+                if writer.status == .completed {
+                    completion(.success(output))
+                } else {
+                    completion(.failure(PipelineError.writer(writer.error?.localizedDescription ?? "")))
+                }
+            }
+        }
+    }
+
+    /// Hands the encoder everything still waiting, then closes both tracks.
+    private func writeRemaining(until deadline: DispatchTime, then done: @escaping () -> Void) {
+        drain()
+        let expired = DispatchTime.now() >= deadline || writer.status != .writing
+        // Closing a track as soon as it is complete lets the other one continue.
+        if !videoFinished, pendingVideo.isEmpty || expired {
+            videoFinished = true
+            if writer.status == .writing { videoInput.markAsFinished() }
+        }
+        if !audioFinished, pendingAudio.isEmpty || audioInput == nil || expired {
+            audioFinished = true
+            if writer.status == .writing { audioInput?.markAsFinished() }
+        }
+        if videoFinished, audioFinished {
+            done()
+        } else {
+            queue.asyncAfter(deadline: .now() + 0.01) { [self] in writeRemaining(until: deadline, then: done) }
         }
     }
 

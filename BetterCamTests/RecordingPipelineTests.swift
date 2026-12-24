@@ -67,7 +67,26 @@ final class RecordingPipelineTests: XCTestCase {
         let finished = expectation(description: "\(name) finished")
         let box = ResultBox()
         var stopped = false
-        for (when, item) in ordered {
+        var fedEarly = Set<Int>()
+        func feedAudio(_ stamp: CMTime) throws {
+            let sample = try XCTUnwrap(SyntheticMedia.tone(at: stamp, samples: 1_024))
+            queue.sync { pipeline.appendAudio(sample) }
+        }
+        /// Sound keeps arriving while the encoder is busy, as it does from a real microphone.
+        func feedNextAudio(after index: Int) throws {
+            for next in ordered.indices where next > index && !fedEarly.contains(next) {
+                if ordered[next].0 >= seconds { return }
+                switch ordered[next].1 {
+                case .action: return
+                case .video: continue
+                case .audio(_, let stamp):
+                    fedEarly.insert(next)
+                    try feedAudio(stamp)
+                    return
+                }
+            }
+        }
+        for (index, (when, item)) in ordered.enumerated() where !fedEarly.contains(index) {
             if !stopped, when >= seconds {
                 stopped = true
                 pipeline.stop(at: time(seconds)) { box.value = $0; finished.fulfill() }
@@ -76,7 +95,9 @@ final class RecordingPipelineTests: XCTestCase {
             while !queue.sync(execute: { pipeline.isReadyForMoreMedia }), waited < 2_000 {
                 usleep(1_000)
                 waited += 1
+                if waited % 5 == 0 { try feedNextAudio(after: index) }
             }
+            XCTAssertLessThan(waited, 2_000, "The recorder stalled in \(name)")
             switch item {
             case .action(.flip(let position), let at): pipeline.flip(to: position, at: time(at))
             case .action(.pause, let at): pipeline.pause(at: time(at))
@@ -86,8 +107,7 @@ final class RecordingPipelineTests: XCTestCase {
                 let sample = try XCTUnwrap(media.frame(from: position, at: time(at)))
                 queue.sync { pipeline.appendVideo(sample, from: position) }
             case .audio(_, let stamp):
-                let sample = try XCTUnwrap(SyntheticMedia.tone(at: stamp, samples: 1_024))
-                queue.sync { pipeline.appendAudio(sample) }
+                try feedAudio(stamp)
             }
         }
         await fulfillment(of: [finished], timeout: 30)

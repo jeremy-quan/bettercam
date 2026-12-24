@@ -37,13 +37,13 @@ final class CameraModel: ObservableObject {
     @Published var torch = false { didSet { if torch != oldValue { camera.setTorch(torch) } } }
 
     // Choices that are remembered between launches.
-    @AppStorage("flash") var flash: FlashSetting = .auto
-    @AppStorage("timer") var timer: TimerSetting = .off
-    @AppStorage("aspect") var aspect: PhotoAspect = .fourThree
-    @AppStorage("live") var livePhoto = true
-    @AppStorage("quality") var quality: VideoQuality = .hd30
-    @AppStorage("grid") var showsGrid = false
-    @AppStorage("mirrorFront") var mirrorFront = false
+    @Published var flash = Stored.value("flash", default: FlashSetting.auto) { didSet { Stored.save(flash, "flash") } }
+    @Published var timer = Stored.value("timer", default: TimerSetting.off) { didSet { Stored.save(timer, "timer") } }
+    @Published var aspect = Stored.value("aspect", default: PhotoAspect.fourThree) { didSet { Stored.save(aspect, "aspect") } }
+    @Published var quality = Stored.value("quality", default: VideoQuality.hd30) { didSet { Stored.save(quality, "quality") } }
+    @Published var livePhoto = Stored.flag("live", default: true) { didSet { Stored.save(livePhoto, "live") } }
+    @Published var showsGrid = Stored.flag("grid", default: false) { didSet { Stored.save(showsGrid, "grid") } }
+    @Published var mirrorFront = Stored.flag("mirrorFront", default: false) { didSet { Stored.save(mirrorFront, "mirrorFront") } }
 
     let camera: CameraBackend
     private var clock: Timer?
@@ -454,4 +454,18 @@ final class CameraModel: ObservableObject {
         if let image = await PhotoLibrary.image(for: newest, size: CGSize(width: 200, height: 200)) { thumbnail = image }
         #endif
     }
+}
+
+/// Remembers choices between launches.
+private enum Stored {
+    static func value<Choice: RawRepresentable>(_ key: String, default fallback: Choice) -> Choice {
+        (UserDefaults.standard.object(forKey: key) as? Choice.RawValue).flatMap(Choice.init(rawValue:)) ?? fallback
+    }
+    static func flag(_ key: String, default fallback: Bool) -> Bool {
+        UserDefaults.standard.object(forKey: key) as? Bool ?? fallback
+    }
+    static func save<Choice: RawRepresentable>(_ choice: Choice, _ key: String) {
+        UserDefaults.standard.set(choice.rawValue, forKey: key)
+    }
+    static func save(_ flag: Bool, _ key: String) { UserDefaults.standard.set(flag, forKey: key) }
 }

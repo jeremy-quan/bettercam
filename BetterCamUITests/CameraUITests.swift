@@ -99,7 +99,13 @@ final class CameraUITests: XCTestCase {
         XCTAssertTrue(app.buttons["tile-Timer"].waitForExistence(timeout: 3))
         snapshot("settings-photo")
         app.buttons["tile-Aspect"].tap()
-        app.buttons["choice-1:1"].tap()
+        let square = app.buttons["choice-1:1"]
+        XCTAssertTrue(square.waitForExistence(timeout: 3))
+        square.tap()
+        let chosen = expectation(for: NSPredicate(format: "isSelected == true"), evaluatedWith: square)
+        wait(for: [chosen], timeout: 5)
+        let picture = app.otherElements["viewfinder"].frame
+        XCTAssertEqual(picture.width, picture.height, accuracy: 2, "The viewfinder must become square")
         snapshot("settings-aspect")
         app.buttons["settingsBack"].tap()
         app.buttons["tile-Timer"].tap()

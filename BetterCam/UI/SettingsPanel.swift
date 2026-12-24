@@ -152,6 +152,7 @@ struct SettingsPanel: View {
                         .contentShape(.capsule)
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(choice == selected ? .isSelected : [])
                 .accessibilityIdentifier("choice-\(choice[keyPath: title])")
             }
         }

@@ -58,7 +58,8 @@ struct CameraScreen: View {
                             .padding(.horizontal, 12)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     } else {
-                        ZoomControl(model: model).padding(.bottom, 14)
+                        // Sits inside the picture, just above its lower edge.
+                        ZoomControl(model: model).padding(.bottom, model.mode.isMovie ? 14 : 46)
                         ShutterRow(model: model).padding(.bottom, 14)
                         BottomRow(model: model) { showsViewer = true }
                     }
@@ -111,7 +112,7 @@ struct CameraScreen: View {
         let height = min(size.width * ratio, size.height)
         let y: CGFloat
         if model.mode.isMovie || ratio > 1.5 {
-            y = max(0, (size.height - height) * 0.2)
+            y = 0
         } else {
             // Square photos stay centred where the 4:3 picture would be.
             let standard = min(size.width * 4 / 3, size.height)
@@ -374,8 +375,7 @@ private struct ModeSwitcher: View {
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(mode == model.mode ? Color.yellow : .white)
                                 .fixedSize()
-                                .padding(.horizontal, 16)
-                                .frame(minWidth: 84, minHeight: 40)
+                                .frame(width: 92, height: 40)
                                 .background {
                                     if mode == model.mode {
                                         Capsule().fill(.white.opacity(0.18))
