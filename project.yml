@@ -1,0 +1,69 @@
+name: BetterCam
+options:
+  bundleIdPrefix: com.bettercam
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  BetterCam:
+    type: application
+    platform: iOS
+    sources: [BetterCam]
+    info:
+      path: Generated/BetterCam-Info.plist
+      properties:
+        CFBundleDisplayName: BetterCam
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: ""
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIRequiresFullScreen: true
+        UIUserInterfaceStyle: Dark
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSCameraUsageDescription: BetterCam uses the cameras to take photos and record video.
+        NSMicrophoneUsageDescription: BetterCam records sound with your videos and Live Photos.
+        NSPhotoLibraryUsageDescription: BetterCam saves what you capture to Photos and shows your recent photos.
+        NSPhotoLibraryAddUsageDescription: BetterCam saves what you capture to Photos.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bettercam.app
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  BetterCamTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [BetterCamTests]
+    dependencies:
+      - target: BetterCam
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+  BetterCamUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [BetterCamUITests]
+    dependencies:
+      - target: BetterCam
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  BetterCam:
+    build:
+      targets:
+        BetterCam: all
+    test:
+      config: Debug
+      targets:
+        - name: BetterCamTests
+          parallelizable: false
+        - name: BetterCamUITests
+          parallelizable: false

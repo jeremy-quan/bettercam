@@ -1,0 +1,100 @@
+name: Build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare
+        run: |
+          mkdir -p out
+          { xcodebuild -version; xcrun simctl list runtimes; } | tee out/environment.txt
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build for iPhone
+        id: device
+        run: |
+          xcodebuild build -project BetterCam.xcodeproj -scheme BetterCam -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build/device \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} 2>&1 | tee out/device-build.log | grep -E 'error:|warning: .*\.swift|BUILD' || true
+          grep -q 'BUILD SUCCEEDED' out/device-build.log
+
+      - name: Package and inspect the IPA
+        run: |
+          app=build/device/Build/Products/Release-iphoneos/BetterCam.app
+          mkdir -p build/ipa/Payload
+          cp -R "$app" build/ipa/Payload/
+          (cd build/ipa && zip -qry ../../out/BetterCam.ipa Payload)
+          {
+            lipo -info "$app/BetterCam"
+            plutil -p "$app/Info.plist"
+            unzip -l out/BetterCam.ipa
+          } | tee out/ipa-contents.txt
+          lipo -archs "$app/BetterCam" | grep -qx arm64
+
+      - name: Test in the simulator
+        id: test
+        if: ${{ !cancelled() }}
+        run: |
+          device=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          found = []
+          for runtime, devices in json.load(sys.stdin)['devices'].items():
+              if 'iOS-26' not in runtime: continue
+              version = tuple(int(n) for n in runtime.split('iOS-')[1].split('-'))
+              for d in devices:
+                  if d['name'] in ('iPhone 16 Pro', 'iPhone 17 Pro', 'iPhone 17'): found.append((version, d['name'], d['udid']))
+          print(max(found)[2])")
+          echo "$device" > build/simulator-id
+          xcrun simctl bootstatus "$device" -b
+          xcodebuild test -project BetterCam.xcodeproj -scheme BetterCam -destination "id=$device" \
+            -derivedDataPath build/sim -resultBundlePath build/tests.xcresult \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO 2>&1 | tee out/tests.log \
+            | grep -E "error:|Test Case|TEST|Executed" || true
+          grep -q 'TEST SUCCEEDED' out/tests.log
+
+      - name: Collect screenshots and recordings
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p build/evidence
+          if [ -d build/tests.xcresult ]; then
+            xcrun xcresulttool export attachments --path build/tests.xcresult --output-path build/evidence/screenshots || true
+          fi
+          if [ -f build/simulator-id ]; then
+            data=$(xcrun simctl get_app_container "$(cat build/simulator-id)" com.bettercam.app data || true)
+            [ -n "$data" ] && cp -R "$data/Documents" build/evidence/documents || true
+          fi
+          (cd build/evidence && zip -qr ../../out/evidence.zip .) || true
+
+      - name: Publish
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ steps.device.outcome }}/${{ steps.test.outcome }}" = "success/success" ]; then
+            title="BetterCam build ${{ github.run_number }}"; flags="--latest"
+            notes="All tests passed. BetterCam.ipa is unsigned: sign it with your own Apple ID."
+          else
+            title="Build ${{ github.run_number }} (failed)"; flags="--prerelease"
+            notes="iPhone build: ${{ steps.device.outcome }}. Tests: ${{ steps.test.outcome }}. Do not install."
+            rm -f out/BetterCam.ipa
+          fi
+          gh release create "build-${{ github.run_number }}" out/* --target "$GITHUB_SHA" --title "$title" --notes "$notes" $flags

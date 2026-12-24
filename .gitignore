@@ -1,0 +1,6 @@
+Generated/
+*.xcodeproj
+build/
+dist/
+.DS_Store
+.claude/
