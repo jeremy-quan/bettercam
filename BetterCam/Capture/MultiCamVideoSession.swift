@@ -15,6 +15,7 @@ final class MultiCamVideoSession: CaptureRig {
     private var cameras: [CameraPosition: Camera] = [:]
     private var observers: [NSKeyValueObservation] = []
     private var throttled = false
+    private let maxPressure: Float
 
     private(set) var position: CameraPosition
     private(set) var quality: VideoQuality = .hd30
@@ -30,23 +31,28 @@ final class MultiCamVideoSession: CaptureRig {
     /// Tries each pair of cameras, best first, until one fits this iPhone's limits.
     static func make(position: CameraPosition, quality: VideoQuality, mirrorFront: Bool, audio: Bool,
                      sink: CaptureSink) -> MultiCamVideoSession? {
-        for pair in DeviceCatalog.multiCamPairs() {
-            do {
-                let rig = try MultiCamVideoSession(back: pair.back, front: pair.front, position: position,
-                                                   quality: quality, mirrorFront: mirrorFront,
-                                                   audio: audio, sink: sink)
-                return rig
-            } catch {
-                Log.shared.write("\(pair.back.localizedName) with \(pair.front.localizedName) is not usable: "
-                                 + error.localizedDescription)
+        let pairs = DeviceCatalog.multiCamPairs()
+        // Prefer cameras the phone can run indefinitely. Failing that, accept ones that may need a
+        // rest when hot, because losing the instant flip altogether would be worse.
+        for sustained in [true, false] {
+            for pair in pairs {
+                do {
+                    return try MultiCamVideoSession(back: pair.back, front: pair.front, position: position,
+                                                    quality: quality, mirrorFront: mirrorFront,
+                                                    audio: audio, sustained: sustained, sink: sink)
+                } catch {
+                    Log.shared.write("\(pair.back.localizedName) with \(pair.front.localizedName) is not usable "
+                                     + "(sustained: \(sustained)): \(error.localizedDescription)")
+                }
             }
         }
         return nil
     }
 
     private init(back: AVCaptureDevice, front: AVCaptureDevice, position: CameraPosition, quality: VideoQuality,
-                 mirrorFront: Bool, audio: Bool, sink: CaptureSink) throws {
+                 mirrorFront: Bool, audio: Bool, sustained: Bool, sink: CaptureSink) throws {
         self.position = position
+        maxPressure = sustained ? 1 : .greatestFiniteMagnitude
         multiCam.beginConfiguration()
         do {
             cameras[.back] = try addCamera(back, position: .back, mirrored: false, sink: sink)
@@ -64,7 +70,7 @@ final class MultiCamVideoSession: CaptureRig {
 
         // Offer only the qualities that both cameras can sustain together.
         for candidate in VideoQuality.allCases where candidate != .hd30 {
-            if apply(candidate), fits { qualities.append(candidate) }
+            if apply(candidate), fits, multiCam.systemPressureCost <= 1 { qualities.append(candidate) }
             Log.shared.write("Both cameras at \(candidate.title): cost \(multiCam.hardwareCost), "
                              + "pressure \(multiCam.systemPressureCost)")
         }
@@ -80,12 +86,19 @@ final class MultiCamVideoSession: CaptureRig {
         Log.shared.write("Both cameras ready: \(back.localizedName) and \(front.localizedName), \(chosen.title)")
     }
 
-    private var fits: Bool { multiCam.hardwareCost <= 1 && multiCam.systemPressureCost <= 1 }
+    private var fits: Bool { multiCam.hardwareCost <= 1 && multiCam.systemPressureCost <= maxPressure }
 
     // MARK: Building
 
     private func addCamera(_ device: AVCaptureDevice, position: CameraPosition, mirrored: Bool,
                            sink: CaptureSink) throws -> Camera {
+        // Photo mode can leave a camera in a format that cannot be used alongside another camera,
+        // so choose a suitable one before the session sees it.
+        guard let format = DeviceCatalog.format(for: device, dimensions: VideoQuality.hd30.dimensions,
+                                                frameRate: VideoQuality.hd30.frameRate, multiCam: true) else {
+            throw RigError("no HD format for two cameras")
+        }
+        device.configure { $0.activeFormat = format }
         let input = try AVCaptureDeviceInput(device: device)
         guard multiCam.canAddInput(input) else { throw RigError("input refused") }
         multiCam.addInputWithNoConnections(input)
