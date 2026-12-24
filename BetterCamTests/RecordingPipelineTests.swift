@@ -35,7 +35,8 @@ final class RecordingPipelineTests: XCTestCase {
     private func record(_ name: String, seconds: Double, actions: [(Double, Action)] = [],
                         start: CameraPosition = .back, frameRate: Int = 30, audio: Bool = true,
                         frontOffset: Double = 0.007, frontScale: Int = 1, lateFrames: Int = 0,
-                        timeLapse: Double? = nil, landscape: Bool = false) async throws -> Report {
+                        timeLapse: Double? = nil, landscape: Bool = false,
+                        missingSound: ClosedRange<Double>? = nil) async throws -> Report {
         let width = landscape ? 640 : 360
         let height = landscape ? 360 : 640
         let settings = RecordingPipeline.Settings(
@@ -58,6 +59,7 @@ final class RecordingPipelineTests: XCTestCase {
         for index in 0..<Int((seconds + tail) * 48_000 / 1_024) {
             let stamp = CMTimeAdd(origin, CMTime(value: CMTimeValue(index * 1_024), timescale: 48_000))
             let base = Double(index * 1_024) / 48_000
+            if missingSound?.contains(base) == true { continue }
             schedule.append((base, .audio(base, stamp)))
         }
         let ordered = schedule.enumerated().sorted {
@@ -91,6 +93,11 @@ final class RecordingPipelineTests: XCTestCase {
                 stopped = true
                 pipeline.stop(at: time(seconds)) { box.value = $0; finished.fulfill() }
             }
+            // Sound is never held back. Only video waits for the encoder.
+            if case .audio(_, let stamp) = item {
+                try feedAudio(stamp)
+                continue
+            }
             var waited = 0
             while !queue.sync(execute: { pipeline.isReadyForMoreMedia }), waited < 2_000 {
                 usleep(1_000)
@@ -106,8 +113,7 @@ final class RecordingPipelineTests: XCTestCase {
                 let media = position == .back ? back : front
                 let sample = try XCTUnwrap(media.frame(from: position, at: time(at)))
                 queue.sync { pipeline.appendVideo(sample, from: position) }
-            case .audio(_, let stamp):
-                try feedAudio(stamp)
+            case .audio: break
             }
         }
         await fulfillment(of: [finished], timeout: 30)
@@ -171,7 +177,7 @@ final class RecordingPipelineTests: XCTestCase {
         XCTAssertLessThan(gaps.max() ?? 0, 2.5 / frameRate, "Gap in the video", file: file, line: line)
         XCTAssertEqual(report.videoDuration, seconds, accuracy: 0.1, file: file, line: line)
         if let audio = report.audioDuration {
-            XCTAssertEqual(audio, report.videoDuration, accuracy: 0.1, "Audio and video differ",
+            XCTAssertEqual(audio, report.videoDuration, accuracy: 0.05, "Audio and video differ",
                            file: file, line: line)
         }
         XCTAssertEqual(report.output.droppedFrames, 0, file: file, line: line)
@@ -237,6 +243,51 @@ final class RecordingPipelineTests: XCTestCase {
                                       actions: [(1, .pause), (1.5, .flip(.front)), (2, .resume), (3, .pause), (3.3, .resume)])
         assertContinuous(report, seconds: 2.7)
         XCTAssertEqual(changes(report.cameras), [.back, .front])
+    }
+
+    func testManyPausesStayInSync() async throws {
+        let actions = (0..<10).flatMap { index -> [(Double, Action)] in
+            [(0.3 + Double(index) * 0.5, .pause), (0.507 + Double(index) * 0.5, .resume)]
+        }
+        let report = try await record("many-pauses", seconds: 5.5, actions: actions)
+        assertContinuous(report, seconds: 5.5 - 10 * 0.207)
+    }
+
+    func testMissingSoundBecomesSilence() async throws {
+        let report = try await record("missing-sound", seconds: 3, missingSound: 1.0...1.4)
+        assertContinuous(report, seconds: 3)
+        XCTAssertEqual(report.output.filledSilence, 0.4, accuracy: 0.03)
+        let before = try await loudness(of: report.output.url, from: 0.5, to: 0.9)
+        let during = try await loudness(of: report.output.url, from: 1.1, to: 1.3)
+        let after = try await loudness(of: report.output.url, from: 1.5, to: 1.9)
+        XCTAssertGreaterThan(before, 500)
+        XCTAssertLessThan(during, 100, "The gap must stay where it happened")
+        XCTAssertGreaterThan(after, 500)
+    }
+
+    /// Average sample size between two times, read back from the movie.
+    private func loudness(of url: URL, from start: Double, to end: Double) async throws -> Double {
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 48_000),
+                                       end: CMTime(seconds: end, preferredTimescale: 48_000))
+        let output = AVAssetReaderTrackOutput(track: try XCTUnwrap(tracks.first), outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false
+        ])
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        var total = 0.0, count = 0
+        while let sample = output.copyNextSampleBuffer(), let block = CMSampleBufferGetDataBuffer(sample) {
+            var values = [Int16](repeating: 0, count: CMBlockBufferGetDataLength(block) / 2)
+            values.withUnsafeMutableBytes {
+                _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!)
+            }
+            total += values.reduce(0) { $0 + abs(Double($1)) }
+            count += values.count
+        }
+        return count == 0 ? 0 : total / Double(count)
     }
 
     func testStopWhilePaused() async throws {

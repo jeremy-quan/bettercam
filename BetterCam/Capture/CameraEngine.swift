@@ -367,8 +367,7 @@ final class CameraEngine: NSObject, CameraBackend, @unchecked Sendable {
             dataQueue.async { self.activePipeline = nil }
             switch result {
             case .success(let output):
-                Log.shared.write("Recording finished: \(output.frames) frames, \(output.droppedFrames) dropped, "
-                                 + "\(output.flips) flips, \(output.duration) s")
+                Log.shared.write("Recording finished: \(output.summary)")
                 Task {
                     let movie = isTimeLapse
                         ? await TimeLapseCondenser.condense(output.url, duration: output.duration)

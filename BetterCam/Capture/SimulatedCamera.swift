@@ -150,6 +150,7 @@ final class SimulatedCamera: CameraBackend, @unchecked Sendable {
                 queue.async { self.pipeline = nil }
                 switch result {
                 case .success(let output):
+                    Log.shared.write("Recording finished: \(output.summary)")
                     send(.recordingFinished(RecordedMovie(url: output.url, duration: output.duration,
                                                           flips: output.flips, note: self.note)))
                 case .failure(let error):

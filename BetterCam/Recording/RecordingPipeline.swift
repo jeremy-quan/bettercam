@@ -52,6 +52,16 @@ final class RecordingPipeline: @unchecked Sendable {
         var frames: Int
         var droppedFrames: Int
         var flips: Int
+        /// Seconds of silence added where sound was missing.
+        var filledSilence: Double
+        /// Longest time one frame took to hand to the encoder, and longest wait between camera frames.
+        var slowestAppend: Double
+        var longestCameraGap: Double
+
+        var summary: String {
+            String(format: "%d frames, %d dropped, %d flips, %.2f s, silence added %.3f s, slowest append %.3f s, longest camera gap %.3f s",
+                   frames, droppedFrames, flips, duration, filledSilence, slowestAppend, longestCameraGap)
+        }
     }
 
     typealias Completion = @Sendable (Result<Output, Error>) -> Void
@@ -77,7 +87,14 @@ final class RecordingPipeline: @unchecked Sendable {
     private var sessionStarted = false
     private var firstVideoTime = CMTime.invalid
     private var lastVideoTime = CMTime.invalid
-    private var lastAudioEnd = CMTime.invalid
+    /// Sound is written as one unbroken run of samples counted from `startTime`. The file writer
+    /// closes any gap it is given, which would make everything after it play early.
+    private var audioFrames: Int64 = 0
+    private var silentFrames: Int64 = 0
+    private static let audioTolerance = 0.010
+    private var slowestAppend = 0.0
+    private var longestCameraGap = 0.0
+    private var lastArrival: DispatchTime?
     private var pendingAudio: [CMSampleBuffer] = []
     /// Frames waiting for the encoder. Kept short because the cameras have few buffers to lend.
     private var pendingVideo: [(buffer: CVPixelBuffer, time: CMTime)] = []
@@ -219,6 +236,11 @@ final class RecordingPipeline: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(queue))
         guard state != .finished,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let arrival = DispatchTime.now()
+        if let lastArrival {
+            longestCameraGap = max(longestCameraGap, Double(arrival.uptimeNanoseconds - lastArrival.uptimeNanoseconds) / 1e9)
+        }
+        lastArrival = arrival
         let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard time.isNumeric, time >= startTime else { return }
 
@@ -278,18 +300,54 @@ final class RecordingPipeline: @unchecked Sendable {
         let duration = CMTime(value: CMTimeValue(samples), timescale: CMTimeScale(rate))
         guard CMTimeAdd(time, duration) > startTime, let start = movieTime(for: time) else { return }
 
-        // A buffer that straddles a pause can overlap what is already written. Trim the overlap.
+        // Compare where this sound belongs with where the written sound ends. Missing sound becomes
+        // silence and overlap is trimmed. Tiny differences are clock jitter and are left alone.
+        let offset = CMTimeSubtract(start, audioTime(rate)).seconds
         var skip = 0
-        if lastAudioEnd.isValid, start < lastAudioEnd {
-            skip = Int((CMTimeSubtract(lastAudioEnd, start).seconds * rate).rounded())
+        if offset > Self.audioTolerance {
+            addSilence(frames: Int((offset * rate).rounded()), format: format, rate: rate)
+        } else if offset < -Self.audioTolerance {
+            skip = Int((-offset * rate).rounded())
             guard skip < samples else { return }
         }
-        let adjusted = CMTimeAdd(start, CMTime(value: CMTimeValue(skip), timescale: CMTimeScale(rate)))
-        guard let buffer = Self.retimed(sampleBuffer, skipping: skip, of: samples, to: adjusted, rate: rate) else { return }
-        lastAudioEnd = CMTimeAdd(start, duration)
+        guard let buffer = Self.retimed(sampleBuffer, skipping: skip, of: samples, to: audioTime(rate), rate: rate) else { return }
+        audioFrames += Int64(samples - skip)
         pendingAudio.append(buffer)
-        if pendingAudio.count > 600 { pendingAudio.removeFirst() }
         drain()
+    }
+
+    /// Where the next written sample belongs.
+    private func audioTime(_ rate: Double) -> CMTime {
+        let scale = CMTimeScale(rate)
+        return CMTimeAdd(CMTimeConvertScale(startTime, timescale: scale, method: .default),
+                         CMTime(value: audioFrames, timescale: scale))
+    }
+
+    private func addSilence(frames: Int, format: CMFormatDescription, rate: Double) {
+        guard let description = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee else { return }
+        let planes = description.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0 ? Int(description.mChannelsPerFrame) : 1
+        let frameSize = Int(description.mBytesPerFrame) * planes
+        var remaining = frames
+        while remaining > 0, frameSize > 0 {
+            let count = min(remaining, Int(rate))
+            var block: CMBlockBuffer?
+            guard CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: count * frameSize,
+                blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+                dataLength: count * frameSize, flags: kCMBlockBufferAssureMemoryNowFlag,
+                blockBufferOut: &block) == kCMBlockBufferNoErr, let block,
+                CMBlockBufferFillDataBytes(with: 0, blockBuffer: block, offsetIntoDestination: 0,
+                                           dataLength: count * frameSize) == kCMBlockBufferNoErr else { return }
+            var sample: CMSampleBuffer?
+            guard CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
+                sampleCount: count, presentationTimeStamp: audioTime(rate), packetDescriptions: nil,
+                sampleBufferOut: &sample) == noErr, let sample else { return }
+            pendingAudio.append(sample)
+            audioFrames += Int64(count)
+            silentFrames += Int64(count)
+            remaining -= count
+        }
     }
 
     // MARK: Timeline
@@ -317,7 +375,10 @@ final class RecordingPipeline: @unchecked Sendable {
         guard sessionStarted, !videoFinished, writer.status == .writing else { return }
         while let next = pendingVideo.first, videoInput.isReadyForMoreMediaData {
             pendingVideo.removeFirst()
-            if !adaptor.append(next.buffer, withPresentationTime: next.time) { reportWriterFailure(); return }
+            let began = DispatchTime.now().uptimeNanoseconds
+            let accepted = adaptor.append(next.buffer, withPresentationTime: next.time)
+            slowestAppend = max(slowestAppend, Double(DispatchTime.now().uptimeNanoseconds - began) / 1e9)
+            if !accepted { reportWriterFailure(); return }
         }
     }
 
@@ -354,7 +415,9 @@ final class RecordingPipeline: @unchecked Sendable {
         let rate = settings.timeLapseInterval == nil ? Int32(settings.frameRate) : Self.timeLapsePlaybackRate
         let end = CMTimeAdd(lastVideoTime, CMTime(value: 1, timescale: rate))
         let output = Output(url: settings.url, duration: CMTimeSubtract(end, firstVideoTime).seconds,
-                            frames: frameCount, droppedFrames: droppedFrames, flips: flipCount)
+                            frames: frameCount, droppedFrames: droppedFrames, flips: flipCount,
+                            filledSilence: Double(silentFrames) / (settings.audio?.sampleRate ?? 48_000),
+                            slowestAppend: slowestAppend, longestCameraGap: longestCameraGap)
         writeRemaining(until: .now() + 5) { [self] in
             guard writer.status == .writing else {
                 completion(.failure(PipelineError.writer(writer.error?.localizedDescription ?? "")))

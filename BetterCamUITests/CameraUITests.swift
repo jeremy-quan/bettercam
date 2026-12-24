@@ -109,13 +109,13 @@ final class CameraUITests: XCTestCase {
         snapshot("settings-aspect")
         app.buttons["settingsBack"].tap()
         app.buttons["tile-Timer"].tap()
-        app.buttons["choice-3s"].tap()
+        app.buttons["choice-10s"].tap() // Long enough to be seen on a slow machine.
         app.buttons["settingsClose"].tap()
         XCTAssertTrue(app.buttons["shutter"].waitForExistence(timeout: 3))
         app.buttons["shutter"].tap()
-        XCTAssertTrue(app.staticTexts["countdown"].waitForExistence(timeout: 2))
+        XCTAssertTrue(app.staticTexts["countdown"].waitForExistence(timeout: 8))
         snapshot("countdown")
-        _ = waitForResult("photo")
+        _ = waitForResult("photo", timeout: 30)
     }
 
     func testZoomButtons() {
