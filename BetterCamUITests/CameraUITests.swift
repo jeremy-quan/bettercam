@@ -104,8 +104,11 @@ final class CameraUITests: XCTestCase {
         square.tap()
         let chosen = expectation(for: NSPredicate(format: "isSelected == true"), evaluatedWith: square)
         wait(for: [chosen], timeout: 5)
-        let picture = app.otherElements["viewfinder"].frame
-        XCTAssertEqual(picture.width, picture.height, accuracy: 2, "The viewfinder must become square")
+        // The shape is animated, so give it time to settle.
+        let viewfinder = app.otherElements["viewfinder"]
+        let deadline = Date().addingTimeInterval(5)
+        while abs(viewfinder.frame.width - viewfinder.frame.height) > 2, Date() < deadline { usleep(200_000) }
+        XCTAssertEqual(viewfinder.frame.width, viewfinder.frame.height, accuracy: 2, "The viewfinder must become square")
         snapshot("settings-aspect")
         app.buttons["settingsBack"].tap()
         app.buttons["tile-Timer"].tap()
