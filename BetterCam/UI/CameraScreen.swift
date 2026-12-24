@@ -453,7 +453,8 @@ private struct ZoomControl: View {
                 .onChanged { value in
                     if dragStart == nil { withAnimation { dragStart = model.zoom } }
                     // Each 90 points doubles or halves the zoom.
-                    model.setZoom((dragStart ?? 1) * pow(2, -value.translation.width / 90))
+                    let factor: CGFloat = pow(CGFloat(2), -value.translation.width / 90)
+                    model.setZoom((dragStart ?? 1) * factor)
                 }
                 .onEnded { _ in withAnimation(.easeOut.delay(0.5)) { dragStart = nil } }
         )
@@ -493,7 +494,7 @@ private struct GridLines: View {
     var body: some View {
         GeometryReader { proxy in
             Path { path in
-                for step in [CGFloat(1) / 3, 2 / 3] {
+                for step in [1.0 / 3.0, 2.0 / 3.0] as [CGFloat] {
                     path.move(to: CGPoint(x: proxy.size.width * step, y: 0))
                     path.addLine(to: CGPoint(x: proxy.size.width * step, y: proxy.size.height))
                     path.move(to: CGPoint(x: 0, y: proxy.size.height * step))

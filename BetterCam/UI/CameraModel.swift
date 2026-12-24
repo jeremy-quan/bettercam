@@ -153,8 +153,8 @@ final class CameraModel: ObservableObject {
             switch direction {
             case .left: if let next = mode.next { select(next) }
             case .right: if let previous = mode.previous { select(previous) }
-            case .up: if focus == nil, !isBusy { withAnimation(.snappy) { showsSettings = true } }
-            case .down: withAnimation(.snappy) { showsSettings = false }
+            case .up: if focus == nil, !isBusy { withAnimation(.snappy) { self.showsSettings = true } }
+            case .down: withAnimation(.snappy) { self.showsSettings = false }
             default: break
             }
         }
