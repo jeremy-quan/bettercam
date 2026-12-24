@@ -36,13 +36,13 @@ final class RecordingPipelineTests: XCTestCase {
                         start: CameraPosition = .back, frameRate: Int = 30, audio: Bool = true,
                         frontOffset: Double = 0.007, frontScale: Int = 1, lateFrames: Int = 0,
                         timeLapse: Double? = nil, landscape: Bool = false,
-                        missingSound: ClosedRange<Double>? = nil) async throws -> Report {
+                        missingSound: ClosedRange<Double>? = nil, live: Bool = true) async throws -> Report {
         let width = landscape ? 640 : 360
         let height = landscape ? 360 : 640
         let settings = RecordingPipeline.Settings(
             url: try outputURL(name), width: width, height: height, frameRate: frameRate,
             bitRate: 2_000_000, codec: .h264, audio: audio ? .init() : nil,
-            timeLapseInterval: timeLapse, realTime: false, drainTimeout: 5)
+            timeLapseInterval: timeLapse, realTime: live, drainTimeout: 5)
         let pipeline = try RecordingPipeline(settings: settings, position: start, startTime: origin, queue: queue)
         let back = SyntheticMedia(width: width, height: height)
         let front = SyntheticMedia(width: width * frontScale, height: height * frontScale)
@@ -69,6 +69,7 @@ final class RecordingPipelineTests: XCTestCase {
         let finished = expectation(description: "\(name) finished")
         let box = ResultBox()
         var stopped = false
+        let began = Date()
         var fedEarly = Set<Int>()
         func feedAudio(_ stamp: CMTime) throws {
             let sample = try XCTUnwrap(SyntheticMedia.tone(at: stamp, samples: 1_024))
@@ -89,6 +90,11 @@ final class RecordingPipelineTests: XCTestCase {
             }
         }
         for (index, (when, item)) in ordered.enumerated() where !fedEarly.contains(index) {
+            if live {
+                // Same writer mode and same pace as a real recording.
+                let early = when - Date().timeIntervalSince(began)
+                if early > 0 { try await Task.sleep(for: .seconds(early)) }
+            }
             if !stopped, when >= seconds {
                 stopped = true
                 pipeline.stop(at: time(seconds)) { box.value = $0; finished.fulfill() }
@@ -346,7 +352,7 @@ final class RecordingPipelineTests: XCTestCase {
         XCTAssertEqual(TimeLapseCondenser.speedUp(for: 30), 1)
         XCTAssertEqual(TimeLapseCondenser.speedUp(for: 41), 2)
         XCTAssertEqual(TimeLapseCondenser.speedUp(for: 240), 8)
-        let report = try await record("condense", seconds: 42, audio: false)
+        let report = try await record("condense", seconds: 42, audio: false, live: false)
         let result = await TimeLapseCondenser.condense(report.output.url, duration: report.output.duration)
         XCTAssertEqual(result.duration, 21, accuracy: 0.2)
         let actual = try await AVURLAsset(url: result.url).load(.duration).seconds
